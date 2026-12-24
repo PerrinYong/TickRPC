@@ -21,7 +21,7 @@ python -c "from tickrpc import TickRpcClient, SimulatedTickHost"
 
 也可以在使用方的 Python 导入根目录执行 `git submodule add https://github.com/PerrinYong/TickRPC.git tickrpc`。保留小写目录名即可直接 `import tickrpc`。
 
-开发时使用独立虚拟环境，执行 `python -m pip install -e ".[test]"` 和 `python -m pytest -q`。完整测试还需要 .NET SDK、TypeScript 编译器和 Node.js 22+。测试使用本机回环连接、C# 测试宿主和 Node.js，不依赖真机。
+开发时使用独立虚拟环境，执行 `python -m pip install -e ".[test]"` 和 `python -m pytest -q`。完整测试还需要 .NET SDK、TypeScript 编译器和 Node.js 22+。测试使用本机回环连接、C# 测试宿主和 Node.js，不依赖真机。Lua 动态测试从 PATH 查找 `luajit` 或 `lua`，也可以设置 `TICKRPC_LUA` 指向解释器。未安装时跳过该项。
 
 ## 核心特性
 
@@ -287,14 +287,30 @@ host.close()
 # 模式 B：也可调用 host.connect_ws(hub.ws_url) 连接 ReverseWsHub
 ```
 
+## 如何复用宿主 SDK
+
+各语言共享 `tickrpc/v1` 协议。同一语言内，基类维护操作注册表、握手、就绪状态、请求分派、错误和回执。引擎适配层提供帧调度、计时、连接生命周期和引擎信息。游戏代码在实例上注册操作。
+
+| 语言 | 复用入口 | 现有实现 | 新宿主需要提供 |
+|---|---|---|---|
+| C# | `TickRpcSession`、`TickRpcTcpSession` | `TickRpcHost` 组合内部 `UnitySession` | 引擎信息、主线程 Tick、协程启动、延时和连接关闭。TCP 子类自带监听与收包 |
+| TypeScript | `TickRpcAgentBase`、`TickRpcAgent`、`FrameTickRpcAgent` | 通用 WebSocket、Cocos Creator、LayaAir | 已有 WebSocket 时只需实现调度。自有通道实现 `sendText`、`close`，并调用 `handleRawMessage` |
+| Lua | `AgentBase:extend()` | `CocosAgent` | 连接创建、事件绑定、发送和延时回调 |
+| C++ | `FTickRpcSession` | `FTickRpcServer` | 提供宿主信息、时钟、进程号、回包和延时执行。基类依赖 Unreal Core 与 Json 类型 |
+
+只增加游戏操作时，复用现有宿主即可。新增引擎适配时，测试握手操作列表、执行线程、延时单位、独立观测、异常回执与重连隔离。终止类操作先回传 `TRIGGER_SCHEDULED`，再交给宿主调度。该确认只表示已接受调度。
+
+为保留单文件复制方式，各基类与对应适配器放在同一个源码文件。Python 调用和协议字段保持不变。
+
 ## 多引擎运行时接入指南
 
 所有客户端运行时均坚持：**显式操作注册表（避免重型反射）**、**空闲帧零锁零分配**、**完整的 `-32700` / `-32600` 错误响应**与**严禁内部调用引擎错误日志接口**。
 
 ### Unity（`runtimes/unity/TickRpcHost.cs` + `TickRpcWebSocket.jslib`）
 
-- 命名空间：`namespace TickRpc`。
-- 原生平台（Android / iOS / Windows / macOS / OpenHarmony）将监听 `_acceptThread` 与每连接 `ClientSession` 读取线程解耦，半开或空闲 TCP 连接绝不阻塞新客户端接入；主线程 `Update()` 首行通过 `Volatile.Read(ref _pendingCount) == 0 && _activeCoroutines == 0` 短路，空闲帧 `0` 锁、`0 B` GC。
+- 命名空间：`namespace TickRpc`。Unity 继续使用 `TickRpcHost` 组件，公开注册与启动方法不变。WebGL 另带 `TickRpcWebSocket.jslib`。
+- 其他 C# 宿主可在编译时定义 `TICKRPC_CORE_ONLY` 排除 Unity 引用，继承 `TickRpcTcpSession` 并在主线程每帧调用 `Tick()`。自带传输时改为继承 `TickRpcSession`，收到完整消息后调用 `EnqueueJsonMessage(json, reply)`。
+- 原生平台（Android / iOS / Windows / macOS / OpenHarmony）将监听 `_acceptThread` 与每连接 `ClientSession` 读取线程解耦，半开或空闲 TCP 连接绝不阻塞新客户端接入；主线程 `Update()` 调用 `Tick()`，通过 `Volatile.Read(ref _pendingCount) == 0 && _activeCoroutines == 0` 短路，空闲帧 `0` 锁、`0 B` GC。
 - 同时支持同步委托（`RegisterOperation`）、`IEnumerator` 多帧协程（`RegisterCoroutine`）、`SetReady` / `SetEnsureReadyHandler` 以及两阶段延迟触发的 `rpc.schedule_terminal`。
 - WebGL 与微信/抖音小游戏通过 `TickRpcWebSocket.jslib`（显式声明 Emscripten `__deps: ["$TickRpcWsState"]` 与旧连接回调隔离守卫）桥接浏览器 `WebSocket` 或 `wx.connectSocket`，主动连入宿主机 `ReverseWsHub`。
 - 内部不调用 `Debug.LogError` / `Debug.LogException`，协议或参数错误统一通过 JSON-RPC `error` 字段回传。
@@ -305,6 +321,20 @@ host.close()
 - 兼容 **Cocos Creator 2.x / 3.x**、**LayaAir 3.x**、标准 Web 浏览器及微信/抖音小游戏（自动适配 `WebSocket` / `wx.connectSocket` / `tt.connectSocket`），内置旧 Socket 回调隔离守卫。
 - 导出 `decodeIncomingData`，原生支持文本帧与二进制 WebSocket 帧（`Uint8Array` / `ArrayBuffer` / `DataView`）解码：优先使用 `globalThis.TextDecoder`，在缺失 `TextDecoder` 的精简运行时自动切换纯 TypeScript UTF-8 解码回退。
 - 支持同步返回值、`Promise` 异步步骤及 `setReady` / `setEnsureReadyHandler`。
+
+`TickRpcAgent` 沿用收到消息后立即派发的行为。需要在引擎帧中派发时，按目标选择一个适配器。传入当前组件或计时器，无需引入引擎类型包。
+
+```ts
+// Cocos Creator 组件中使用 this.scheduleOnce，单位为秒
+const agent = new CocosTickRpcAgent(this, { engineVersion: "3.8.7" });
+// LayaAir 中改用 new LayaTickRpcAgent(Laya.timer)
+// 普通请求走 frameOnce，延时操作走 once，单位为毫秒
+agent.registerOperation("scene.name", () => ({ name: currentSceneName() }));
+agent.connect(wsUrl);
+// 组件销毁前调用 agent.close()
+```
+
+自定义帧驱动宿主可继承 `FrameTickRpcAgent` 并实现 `schedule(callback, delayMs)`。零延时排到下一帧。组件或计时器暂停期间，等待该调度器的请求会延后。
 
 ### Unreal Engine（`runtimes/unreal/TickRpcServer.h` + `TickRpcServer.cpp`）
 
@@ -317,6 +347,8 @@ host.close()
 - 采用纯模块化 `return tickrpc` 导出，**不写入全局命名空间**，完全兼容 `CC_DISABLE_GLOBAL` 严格模式。
 - 优先复用 `cjson.safe`（绑定 `cjson.empty_array_mt` 与 `cjson.null`，确保空数组稳定序列化为 `[]`），并在无 `cjson` 环境下内置完整支持 Unicode 代理对（Surrogate Pair）转 UTF-8（`codepoint_to_utf8`）的纯 Lua JSON 编解码器。
 - 适配 `cc.WebSocket` 出站连接 `ReverseWsHub`（含旧连接实例隔离守卫），支持跨帧/定时异步步骤与五端统一的 `ensure_ready` 及 JSON-RPC 2.0 错误响应语义。
+
+`tickrpc.new_agent(opts)` 仍返回 Cocos2d-x 适配器。其他 Lua 宿主可以用 `local Host = tickrpc.AgentBase:extend()` 创建子类，设置 `Host.engine_name`，按需覆盖 `create_socket`、`bind_socket` 和 `send_text`，再通过 `Host:new(opts)` 创建实例。基类默认使用 `ws_factory(url)` 与 socket 的 `on_open/on_message/on_close/send/close` 方法。通过 `opts.schedule_once(delay_s, fn)` 提供秒级调度，通过 `opts.clock_ms()` 提供毫秒时钟。
 
 ## 传输安全与工程边界
 

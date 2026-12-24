@@ -395,31 +395,20 @@ local function default_clock_ms()
     return os_clock() * 1000.0
 end
 
-local function default_schedule_once(delay_s, fn)
-    local cc_env = rawget(_G, "cc")
-    if cc_env and cc_env.Director then
-        local director = cc_env.Director:getInstance()
-        local scheduler = director and director:getScheduler()
-        if scheduler then
-            local entry_id
-            entry_id = scheduler:scheduleScriptFunc(function()
-                scheduler:unscheduleScriptEntry(entry_id)
-                fn()
-            end, delay_s, false)
-            return entry_id
-        end
-    end
-    fn()
-    return nil
-end
-
-local Agent = {}
+-- Common session. Each class has its own method table; each instance owns its state.
+local Agent = { engine_name = "lua" }
 Agent.__index = Agent
 
-function tickrpc.new_agent(opts)
+function Agent:extend()
+    local child = setmetatable({}, { __index = self })
+    child.__index = child
+    return child
+end
+
+function Agent:new(opts)
     local cfg = opts or {}
-    local self = setmetatable({
-        _engine = cfg.engine or "cocos2dx-lua",
+    return setmetatable({
+        _engine = cfg.engine or self.engine_name,
         _engine_version = cfg.engine_version or "",
         _platform = cfg.platform or "unknown",
         _session_id = cfg.session_id or "",
@@ -429,14 +418,27 @@ function tickrpc.new_agent(opts)
         _ensure_ready = cfg.ensure_ready,
         _on_diagnostic = cfg.on_diagnostic,
         _ws_factory = cfg.ws_factory,
-        _schedule_once = cfg.schedule_once or default_schedule_once,
+        _schedule_once = cfg.schedule_once or self.schedule_once,
         _clock_ms = cfg.clock_ms or default_clock_ms,
         _handlers = {},
         _socket = nil,
         _connected = false,
         _quiesce_until_ms = 0,
-    }, Agent)
-    return self
+    }, self)
+end
+
+function Agent:create_socket(url)
+    if self._ws_factory then return self._ws_factory(url) end
+end
+
+function Agent:bind_socket(ws, on_open, on_message, on_close)
+    ws:on_open(on_open)
+    ws:on_message(on_message)
+    ws:on_close(on_close)
+end
+
+function Agent:send_text(ws, text)
+    ws:send(text)
 end
 
 function Agent:_diag(msg)
@@ -499,7 +501,7 @@ function Agent:_send_json(payload)
     local ok, encoded = pcall(encode_json, payload)
     if ok and encoded then
         pcall(function()
-            self._socket:sendString(encoded)
+            self:send_text(self._socket, encoded)
         end)
     end
 end
@@ -650,7 +652,7 @@ function Agent:handle_raw_message(raw_text)
         return
     end
 
-    if method == "rpc.call" then
+    if method == "rpc.call" or method == "rpc.schedule_terminal" then
         local op_name = params.operation
         if type(op_name) ~= "string" or op_name == "" then
             self:_send_error(req_id, ERR_INVALID_PARAMS, "Missing required parameter 'operation'", nil, has_id)
@@ -662,6 +664,32 @@ function Agent:handle_raw_message(raw_text)
             return
         end
         local ctx = create_context(op_name, params.args, params.context)
+        if method == "rpc.schedule_terminal" then
+            if not self._schedule_once then
+                self:_send_error(req_id, ERR_OPERATION_FAILED, "Host scheduler unavailable", nil, has_id)
+                return
+            end
+            local delay_ms = math_max(0, tonumber(params.delay_ms) or 20)
+
+            -- Phase 1: send pre-confirmation before scheduling delayed termination.
+            self:_send_result(req_id, {
+                status = "TRIGGER_SCHEDULED",
+                operation = op_name,
+                pid = self._pid,
+                delay_ms = delay_ms,
+                metadata = { session_id = self._session_id },
+            }, has_id)
+
+            self._schedule_once(delay_ms / 1000.0, function()
+                local ok, err = pcall(entry.fn, ctx)
+                if not ok then
+                    self:_diag("Terminal operation failed: " .. tostring(err))
+                end
+                self:close()
+            end)
+            return
+        end
+
         local started_ms = self._clock_ms()
 
         local function finish(ok, ret)
@@ -710,66 +738,19 @@ function Agent:handle_raw_message(raw_text)
         return
     end
 
-    if method == "rpc.schedule_terminal" then
-        local op_name = params.operation
-        if type(op_name) ~= "string" or op_name == "" then
-            self:_send_error(req_id, ERR_INVALID_PARAMS, "Missing required parameter 'operation'", nil, has_id)
-            return
-        end
-        local entry = self._handlers[op_name]
-        if not entry then
-            self:_send_error(req_id, ERR_METHOD_NOT_FOUND, "Unknown operation: " .. op_name, nil, has_id)
-            return
-        end
-        local delay_ms = math_max(0, tonumber(params.delay_ms) or 20)
-        local ctx = create_context(op_name, params.args, params.context)
-
-        -- Phase 1: send pre-confirmation before scheduling delayed termination.
-        self:_send_result(req_id, {
-            status = "TRIGGER_SCHEDULED",
-            operation = op_name,
-            pid = self._pid,
-            delay_ms = delay_ms,
-            metadata = { session_id = self._session_id },
-        }, has_id)
-
-        self._schedule_once(delay_ms / 1000.0, function()
-            local ok, err = pcall(entry.fn, ctx)
-            if not ok then
-                self:_diag("Terminal operation failed: " .. tostring(err))
-            end
-            self:close()
-        end)
-        return
-    end
-
     self:_send_error(req_id, ERR_METHOD_NOT_FOUND, "Unknown RPC method: " .. method, nil, has_id)
 end
 
 function Agent:connect(ws_url)
     self:close()
-    local ws
-    if self._ws_factory then
-        ws = self._ws_factory(ws_url)
-    else
-        local cc_env = rawget(_G, "cc")
-        if cc_env and cc_env.WebSocket then
-            ws = cc_env.WebSocket:create(ws_url)
-        end
-    end
+    local ws = self:create_socket(ws_url)
     if not ws then
         self:_diag("No WebSocket client implementation available.")
         return false
     end
 
     self._socket = ws
-    local cc_env = rawget(_G, "cc")
-    local ev_open = (cc_env and cc_env.WEBSOCKET_OPEN) or 0
-    local ev_message = (cc_env and cc_env.WEBSOCKET_MESSAGE) or 1
-    local ev_close = (cc_env and cc_env.WEBSOCKET_CLOSE) or 2
-    local ev_error = (cc_env and cc_env.WEBSOCKET_ERROR) or 3
-
-    ws:registerScriptHandler(function()
+    local function on_open()
         if self._socket ~= ws then
             return
         end
@@ -779,33 +760,26 @@ function Agent:connect(ws_url)
             method = "rpc.hello",
             params = self:build_hello(),
         })
-    end, ev_open)
+    end
 
-    ws:registerScriptHandler(function(raw_text)
+    local function on_message(raw_text)
         if self._socket ~= ws then
             return
         end
         if type(raw_text) == "string" then
             self:handle_raw_message(raw_text)
         end
-    end, ev_message)
+    end
 
-    ws:registerScriptHandler(function()
+    local function on_close()
         if self._socket ~= ws then
             return
         end
         self._connected = false
         self._socket = nil
-    end, ev_close)
+    end
 
-    ws:registerScriptHandler(function()
-        if self._socket ~= ws then
-            return
-        end
-        self._connected = false
-        self._socket = nil
-    end, ev_error)
-
+    self:bind_socket(ws, on_open, on_message, on_close)
     return true
 end
 
@@ -818,6 +792,57 @@ function Agent:close()
             ws:close()
         end)
     end
+end
+
+-- Cocos2d-x adapter. The base class never looks up engine globals.
+local CocosAgent = Agent:extend()
+CocosAgent.engine_name = "cocos2dx-lua"
+
+function CocosAgent:create_socket(url)
+    if self._ws_factory then return self._ws_factory(url) end
+    local cc_env = rawget(_G, "cc")
+    if cc_env and cc_env.WebSocket then return cc_env.WebSocket:create(url) end
+end
+
+function CocosAgent:bind_socket(ws, on_open, on_message, on_close)
+    local cc_env = rawget(_G, "cc")
+    local ev_open = (cc_env and cc_env.WEBSOCKET_OPEN) or 0
+    local ev_message = (cc_env and cc_env.WEBSOCKET_MESSAGE) or 1
+    local ev_close = (cc_env and cc_env.WEBSOCKET_CLOSE) or 2
+    local ev_error = (cc_env and cc_env.WEBSOCKET_ERROR) or 3
+    ws:registerScriptHandler(on_open, ev_open)
+    ws:registerScriptHandler(on_message, ev_message)
+    ws:registerScriptHandler(on_close, ev_close)
+    ws:registerScriptHandler(on_close, ev_error)
+end
+
+function CocosAgent:send_text(ws, text)
+    ws:sendString(text)
+end
+
+function CocosAgent.schedule_once(delay_s, fn)
+    local cc_env = rawget(_G, "cc")
+    if cc_env and cc_env.Director then
+        local director = cc_env.Director:getInstance()
+        local scheduler = director and director:getScheduler()
+        if scheduler then
+            local entry_id
+            entry_id = scheduler:scheduleScriptFunc(function()
+                scheduler:unscheduleScriptEntry(entry_id)
+                fn()
+            end, delay_s, false)
+            return entry_id
+        end
+    end
+    fn()
+    return nil
+end
+
+tickrpc.AgentBase = Agent
+tickrpc.CocosAgent = CocosAgent
+
+function tickrpc.new_agent(opts)
+    return CocosAgent:new(opts)
 end
 
 return tickrpc

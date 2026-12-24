@@ -4,7 +4,10 @@
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "IPAddress.h"
-#include "Misc/CoreGlobals.h"
+#include "CoreGlobals.h"
+#include "Misc/OutputDeviceRedirector.h"
+#include "Misc/ScopeLock.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -175,8 +178,7 @@ void FTickRpcContext::RecordObservedEvent(
 }
 
 FTickRpcServer::FTickRpcServer()
-    : HelloMetadata(MakeShared<FJsonObject>())
-    , ServerAliveFlag(MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false))
+    : ServerAliveFlag(MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false))
 {
 }
 
@@ -185,7 +187,7 @@ FTickRpcServer::~FTickRpcServer()
     StopServer();
 }
 
-void FTickRpcServer::Configure(
+void FTickRpcSession::Configure(
     const FString& InSessionId,
     bool bInReady,
     TSharedPtr<FJsonObject> InMetadata,
@@ -197,17 +199,17 @@ void FTickRpcServer::Configure(
     DiagnosticSink = MoveTemp(InDiagnosticSink);
 }
 
-void FTickRpcServer::SetReady(bool bInReady)
+void FTickRpcSession::SetReady(bool bInReady)
 {
     bReady = bInReady;
 }
 
-void FTickRpcServer::SetEnsureReadyHandler(FEnsureReadyHandler InHandler)
+void FTickRpcSession::SetEnsureReadyHandler(FEnsureReadyHandler InHandler)
 {
     EnsureReadyHandler = MoveTemp(InHandler);
 }
 
-void FTickRpcServer::RegisterOperation(const FString& Name, FSyncHandler Handler)
+void FTickRpcSession::RegisterOperation(const FString& Name, FSyncHandler Handler)
 {
     if (!Name.IsEmpty() && Handler)
     {
@@ -377,7 +379,7 @@ void FTickRpcServer::Stop()
     bRunning.store(false, std::memory_order_release);
 }
 
-bool FTickRpcServer::IsQuiescing() const
+bool FTickRpcSession::IsQuiescing() const
 {
     return GetMonotonicMs() < QuiesceUntilMonoMs.load(std::memory_order_acquire);
 }
@@ -638,7 +640,7 @@ bool FTickRpcServer::OnGameThreadTick(float DeltaTime)
     return true;
 }
 
-void FTickRpcServer::DispatchRequest(const FPendingRequest& Request)
+void FTickRpcSession::DispatchRequest(const FPendingRequest& Request)
 {
     if (Request.Method == TEXT("rpc.hello"))
     {
@@ -677,7 +679,7 @@ void FTickRpcServer::DispatchRequest(const FPendingRequest& Request)
             Result->SetBoolField(TEXT("ready"), bReady);
             Result->SetStringField(TEXT("protocol"), ProtocolVersion);
             Result->SetStringField(TEXT("session_id"), SessionId);
-            Result->SetNumberField(TEXT("pid"), static_cast<double>(FPlatformProcess::GetCurrentProcessId()));
+            Result->SetNumberField(TEXT("pid"), static_cast<double>(ProcessId()));
             SendResult(Request, Result);
         }
         return;
@@ -703,7 +705,8 @@ void FTickRpcServer::DispatchRequest(const FPendingRequest& Request)
         return;
     }
 
-    if (Request.Method == TEXT("rpc.call"))
+    const bool bTerminal = Request.Method == TEXT("rpc.schedule_terminal");
+    if (Request.Method == TEXT("rpc.call") || bTerminal)
     {
         FString OpName;
         if (!Request.Params.IsValid() || !Request.Params->TryGetStringField(TEXT("operation"), OpName) || OpName.IsEmpty())
@@ -731,25 +734,12 @@ void FTickRpcServer::DispatchRequest(const FPendingRequest& Request)
             Ctx.Context = *RawCtx;
         }
 
-        const double StartedMs = GetMonotonicMs();
-        (*Handler)(Ctx);
-        const double CompletedMs = GetMonotonicMs();
-        SendResult(Request, BuildCallResultPayload(Ctx, StartedMs, CompletedMs));
-        return;
-    }
-
-    if (Request.Method == TEXT("rpc.schedule_terminal"))
-    {
-        FString OpName;
-        if (!Request.Params.IsValid() || !Request.Params->TryGetStringField(TEXT("operation"), OpName) || OpName.IsEmpty())
+        if (!bTerminal)
         {
-            SendError(Request, ErrInvalidParams, TEXT("Missing required parameter 'operation'"));
-            return;
-        }
-        const FSyncHandler* Handler = SyncHandlers.Find(OpName);
-        if (Handler == nullptr || !(*Handler))
-        {
-            SendError(Request, ErrMethodNotFound, FString::Printf(TEXT("Unknown operation: %s"), *OpName));
+            const double StartedMs = GetMonotonicMs();
+            (*Handler)(Ctx);
+            const double CompletedMs = GetMonotonicMs();
+            SendResult(Request, BuildCallResultPayload(Ctx, StartedMs, CompletedMs));
             return;
         }
 
@@ -760,7 +750,7 @@ void FTickRpcServer::DispatchRequest(const FPendingRequest& Request)
         TSharedPtr<FJsonObject> Ack = MakeShared<FJsonObject>();
         Ack->SetStringField(TEXT("status"), TEXT("TRIGGER_SCHEDULED"));
         Ack->SetStringField(TEXT("operation"), OpName);
-        Ack->SetNumberField(TEXT("pid"), static_cast<double>(FPlatformProcess::GetCurrentProcessId()));
+        Ack->SetNumberField(TEXT("pid"), static_cast<double>(ProcessId()));
         Ack->SetNumberField(TEXT("delay_ms"), DelayMs);
         TSharedPtr<FJsonObject> Meta = MakeShared<FJsonObject>();
         Meta->SetStringField(TEXT("session_id"), SessionId);
@@ -769,46 +759,37 @@ void FTickRpcServer::DispatchRequest(const FPendingRequest& Request)
         // Phase 1: send pre-confirmation before scheduling the delayed terminal operation.
         SendResult(Request, Ack);
 
-        FTickRpcContext Ctx;
-        Ctx.Operation = OpName;
-        const TSharedPtr<FJsonObject>* RawArgs = nullptr;
-        if (Request.Params->TryGetObjectField(TEXT("args"), RawArgs) && RawArgs != nullptr)
-        {
-            Ctx.Args = *RawArgs;
-        }
-        const TSharedPtr<FJsonObject>* RawCtx = nullptr;
-        if (Request.Params->TryGetObjectField(TEXT("context"), RawCtx) && RawCtx != nullptr)
-        {
-            Ctx.Context = *RawCtx;
-        }
-
-        FSyncHandler HandlerCopy = *Handler;
-        TSharedRef<std::atomic<bool>, ESPMode::ThreadSafe> AliveFlag = ServerAliveFlag;
-        ActiveAsyncCount.fetch_add(1, std::memory_order_release);
-        FTickerDelegate DelayDelegate = FTickerDelegate::CreateLambda([this, AliveFlag, HandlerCopy, Ctx](float) mutable
-        {
-            if (!AliveFlag->load(std::memory_order_acquire))
-            {
-                return false;
-            }
-            HandlerCopy(Ctx);
-            if (AliveFlag->load(std::memory_order_acquire))
-            {
-                ActiveAsyncCount.fetch_sub(1, std::memory_order_acq_rel);
-                SignalCloseActiveClient();
-            }
-            return false;
-        });
-#if ENGINE_MAJOR_VERSION >= 5
-        FTickerHandle DelayedHandle = FTSTicker::GetCoreTicker().AddTicker(DelayDelegate, static_cast<float>(DelayMs) / 1000.0f);
-#else
-        FTickerHandle DelayedHandle = FTicker::GetCoreTicker().AddTicker(DelayDelegate, static_cast<float>(DelayMs) / 1000.0f);
-#endif
-        TerminalTickerHandles.Add(DelayedHandle);
+        ScheduleTerminal(DelayMs, *Handler, MoveTemp(Ctx));
         return;
     }
 
     SendError(Request, ErrMethodNotFound, FString::Printf(TEXT("Unknown RPC method: %s"), *Request.Method));
+}
+
+void FTickRpcServer::ScheduleTerminal(int32 DelayMs, FSyncHandler HandlerCopy, FTickRpcContext Ctx)
+{
+    TSharedRef<std::atomic<bool>, ESPMode::ThreadSafe> AliveFlag = ServerAliveFlag;
+    ActiveAsyncCount.fetch_add(1, std::memory_order_release);
+    FTickerDelegate DelayDelegate = FTickerDelegate::CreateLambda([this, AliveFlag, HandlerCopy, Ctx](float) mutable
+    {
+        if (!AliveFlag->load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        HandlerCopy(Ctx);
+        if (AliveFlag->load(std::memory_order_acquire))
+        {
+            ActiveAsyncCount.fetch_sub(1, std::memory_order_acq_rel);
+            SignalCloseActiveClient();
+        }
+        return false;
+    });
+#if ENGINE_MAJOR_VERSION >= 5
+    FTickerHandle DelayedHandle = FTSTicker::GetCoreTicker().AddTicker(DelayDelegate, static_cast<float>(DelayMs) / 1000.0f);
+#else
+    FTickerHandle DelayedHandle = FTicker::GetCoreTicker().AddTicker(DelayDelegate, static_cast<float>(DelayMs) / 1000.0f);
+#endif
+    TerminalTickerHandles.Add(DelayedHandle);
 }
 
 bool FTickRpcServer::SendFrame(uint64 ConnectionId, const FString& JsonText)
@@ -854,7 +835,7 @@ bool FTickRpcServer::SendFrame(uint64 ConnectionId, const FString& JsonText)
     return true;
 }
 
-void FTickRpcServer::SendResult(const FPendingRequest& Request, const TSharedPtr<FJsonObject>& ResultObj)
+void FTickRpcSession::SendResult(const FPendingRequest& Request, const TSharedPtr<FJsonObject>& ResultObj)
 {
     if (!Request.bHasId || Request.ConnectionId == 0)
     {
@@ -870,7 +851,7 @@ void FTickRpcServer::SendResult(const FPendingRequest& Request, const TSharedPtr
     SendFrame(Request.ConnectionId, SerializeJson(Envelope));
 }
 
-void FTickRpcServer::SendError(
+void FTickRpcSession::SendError(
     const FPendingRequest& Request,
     int32 Code,
     const FString& Message,
@@ -898,7 +879,21 @@ void FTickRpcServer::SendError(
     SendFrame(Request.ConnectionId, SerializeJson(Envelope));
 }
 
-TSharedPtr<FJsonObject> FTickRpcServer::BuildHelloPayload() const
+void FTickRpcServer::FillHostInfo(FJsonObject& Hello) const
+{
+    Hello.SetStringField(TEXT("engine"), TEXT("unreal"));
+    Hello.SetStringField(
+        TEXT("engine_version"),
+        FString::Printf(TEXT("%d.%d.%d"), ENGINE_MAJOR_VERSION, ENGINE_MINOR_VERSION, ENGINE_PATCH_VERSION));
+    Hello.SetStringField(TEXT("platform"), FPlatformProperties::IniPlatformName());
+}
+
+uint32 FTickRpcServer::ProcessId() const
+{
+    return FPlatformProcess::GetCurrentProcessId();
+}
+
+TSharedPtr<FJsonObject> FTickRpcSession::BuildHelloPayload() const
 {
     TArray<TSharedPtr<FJsonValue>> Ops;
     for (const auto& Pair : SyncHandlers)
@@ -907,20 +902,16 @@ TSharedPtr<FJsonObject> FTickRpcServer::BuildHelloPayload() const
     }
     TSharedPtr<FJsonObject> Hello = MakeShared<FJsonObject>();
     Hello->SetStringField(TEXT("protocol"), ProtocolVersion);
-    Hello->SetStringField(TEXT("engine"), TEXT("unreal"));
-    Hello->SetStringField(
-        TEXT("engine_version"),
-        FString::Printf(TEXT("%d.%d.%d"), ENGINE_MAJOR_VERSION, ENGINE_MINOR_VERSION, ENGINE_PATCH_VERSION));
-    Hello->SetStringField(TEXT("platform"), FPlatformProperties::IniPlatformName());
+    FillHostInfo(*Hello);
     Hello->SetStringField(TEXT("session_id"), SessionId);
-    Hello->SetNumberField(TEXT("pid"), static_cast<double>(FPlatformProcess::GetCurrentProcessId()));
+    Hello->SetNumberField(TEXT("pid"), static_cast<double>(ProcessId()));
     Hello->SetBoolField(TEXT("ready"), bReady);
     Hello->SetArrayField(TEXT("operations"), Ops);
     Hello->SetObjectField(TEXT("metadata"), HelloMetadata.IsValid() ? HelloMetadata : MakeShared<FJsonObject>());
     return Hello;
 }
 
-TSharedPtr<FJsonObject> FTickRpcServer::BuildCallResultPayload(
+TSharedPtr<FJsonObject> FTickRpcSession::BuildCallResultPayload(
     const FTickRpcContext& Ctx,
     double StartedMonoMs,
     double CompletedMonoMs) const
@@ -987,7 +978,7 @@ void FTickRpcServer::ReapFinishedReaders()
     }
 }
 
-void FTickRpcServer::EmitDiagnostic(const FString& Message) const
+void FTickRpcSession::EmitDiagnostic(const FString& Message) const
 {
     if (DiagnosticSink)
     {
@@ -995,12 +986,12 @@ void FTickRpcServer::EmitDiagnostic(const FString& Message) const
     }
 }
 
-double FTickRpcServer::GetMonotonicMs()
+double FTickRpcServer::GetMonotonicMs() const
 {
     return FPlatformTime::Seconds() * 1000.0;
 }
 
-FString FTickRpcServer::SerializeJson(const TSharedPtr<FJsonObject>& Obj)
+FString FTickRpcSession::SerializeJson(const TSharedPtr<FJsonObject>& Obj)
 {
     FString Out;
     TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =

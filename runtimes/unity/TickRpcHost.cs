@@ -9,7 +9,9 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+#if !TICKRPC_CORE_ONLY
 using UnityEngine;
+#endif
 
 namespace TickRpc
 {
@@ -66,17 +68,19 @@ namespace TickRpc
         }
     }
 
-    /// <summary>
-    /// Zero-dependency TickRPC host for Unity (Native TCP listener + WebGL/MiniGame Reverse WS).
-    /// Idle frames perform only a single atomic read with zero locks and zero managed allocations.
-    /// Diagnostic messages are delivered exclusively via optional callback or JSON-RPC responses.
-    /// </summary>
-    public sealed class TickRpcHost : MonoBehaviour
+    /// <summary>Engine-neutral RPC session. Feed messages from the transport and pump Tick on the game thread.</summary>
+    public abstract class TickRpcSession
     {
+        protected abstract string EngineName { get; }
+        protected abstract string EngineVersion { get; }
+        protected abstract string PlatformName { get; }
+        protected abstract void StartRoutine(IEnumerator routine);
+        protected abstract object WaitForDelay(int milliseconds);
+        public abstract void StopTransport();
+
         public const string ProtocolVersion = "tickrpc/v1";
         public const int DefaultTcpPort = 15009;
         public const int MaxFrameBytes = 4 * 1024 * 1024;
-        private const int InitialReceiveBufferBytes = 16 * 1024;
 
         private const int ErrParseError = -32700;
         private const int ErrInvalidRequest = -32600;
@@ -98,7 +102,6 @@ namespace TickRpc
         private readonly Dictionary<string, Func<RpcContext, IEnumerator>> _coroutineHandlers =
             new Dictionary<string, Func<RpcContext, IEnumerator>>(StringComparer.Ordinal);
         private readonly ConcurrentQueue<PendingRequest> _inboundQueue = new ConcurrentQueue<PendingRequest>();
-        private readonly object _sendLock = new object();
 
         private Func<Dictionary<string, object>, Dictionary<string, object>> _ensureReadyHandler;
         private Action<string> _diagnosticSink;
@@ -109,43 +112,8 @@ namespace TickRpc
         private int _pendingCount;
         private int _activeCoroutines;
         private double _quiesceUntilMonoMs;
-        private Stopwatch _monoClock;
+        private readonly Stopwatch _monoClock = Stopwatch.StartNew();
 
-#if UNITY_WEBGL && !UNITY_EDITOR
-        [DllImport("__Internal")]
-        private static extern void TickRpcWsConnect(
-            string url,
-            string gameObjectName,
-            string onOpenMethod,
-            string onMessageMethod,
-            string onCloseMethod);
-
-        [DllImport("__Internal")]
-        private static extern void TickRpcWsSend(string text);
-
-        [DllImport("__Internal")]
-        private static extern void TickRpcWsClose();
-
-        private bool _wsConnected;
-#else
-        private sealed class ClientSession
-        {
-            public long ConnectionId;
-            public TcpClient Client;
-            public NetworkStream Stream;
-            public Thread ReaderThread;
-        }
-
-        private TcpListener _listener;
-        private Thread _acceptThread;
-        private ClientSession _activeSession;
-        private readonly List<ClientSession> _sessions = new List<ClientSession>();
-        private long _nextConnectionId;
-        private volatile bool _running;
-        private readonly byte[] _lengthPrefixScratch = new byte[4];
-#endif
-
-        public int ListeningPort { get; private set; }
         public bool IsReady => _ready;
         public string SessionId => _sessionId;
         public bool IsQuiescing => GetMonotonicMs() < _quiesceUntilMonoMs;
@@ -194,123 +162,7 @@ namespace TickRpc
             _coroutineHandlers[name] = handler;
         }
 
-        private void Awake()
-        {
-            _monoClock = Stopwatch.StartNew();
-        }
-
-        public void StartTcp(string host = "127.0.0.1", int port = DefaultTcpPort)
-        {
-#if UNITY_WEBGL && !UNITY_EDITOR
-            EmitDiagnostic("TCP listen mode is unavailable in WebGL builds; call StartReverseWs instead.");
-#else
-            StopTransport();
-            if (_monoClock == null)
-            {
-                _monoClock = Stopwatch.StartNew();
-            }
-            IPAddress bindAddr = string.IsNullOrEmpty(host) ? IPAddress.Loopback : IPAddress.Parse(host);
-            _listener = new TcpListener(bindAddr, port);
-            _listener.Start(4);
-            ListeningPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            _running = true;
-            _acceptThread = new Thread(AcceptLoop)
-            {
-                IsBackground = true,
-                Name = "TickRpc-Accept"
-            };
-            _acceptThread.Start();
-            EmitDiagnostic("LISTENING tcp://" + bindAddr + ":" + ListeningPort);
-#endif
-        }
-
-        public void StartReverseWs(string wsUrl)
-        {
-            if (_monoClock == null)
-            {
-                _monoClock = Stopwatch.StartNew();
-            }
-#if UNITY_WEBGL && !UNITY_EDITOR
-            TickRpcWsConnect(wsUrl, gameObject.name, "OnWsOpen", "OnWsMessage", "OnWsClose");
-#else
-            EmitDiagnostic("Reverse WebSocket native stub: use WebGL jslib build target or StartTcp.");
-#endif
-        }
-
-        public void StopTransport()
-        {
-#if UNITY_WEBGL && !UNITY_EDITOR
-            if (_wsConnected)
-            {
-                _wsConnected = false;
-                TickRpcWsClose();
-            }
-#else
-            _running = false;
-            TcpListener listener = _listener;
-            _listener = null;
-            try
-            {
-                listener?.Stop();
-            }
-            catch
-            {
-                // Ignore shutdown race.
-            }
-
-            Thread acceptToJoin = _acceptThread;
-            _acceptThread = null;
-
-            List<ClientSession> sessionsToJoin;
-            lock (_sendLock)
-            {
-                _activeSession = null;
-                sessionsToJoin = new List<ClientSession>(_sessions);
-                _sessions.Clear();
-            }
-
-            for (int i = 0; i < sessionsToJoin.Count; i++)
-            {
-                SafeCloseTcpClient(sessionsToJoin[i].Client, sessionsToJoin[i].Stream);
-            }
-
-            Thread current = Thread.CurrentThread;
-            if (acceptToJoin != null && !ReferenceEquals(acceptToJoin, current))
-            {
-                try
-                {
-                    acceptToJoin.Join(2000);
-                }
-                catch
-                {
-                    // Ignore join interruption.
-                }
-            }
-
-            for (int i = 0; i < sessionsToJoin.Count; i++)
-            {
-                Thread rt = sessionsToJoin[i].ReaderThread;
-                if (rt != null && !ReferenceEquals(rt, current))
-                {
-                    try
-                    {
-                        rt.Join(2000);
-                    }
-                    catch
-                    {
-                        // Ignore join interruption.
-                    }
-                }
-            }
-#endif
-        }
-
-        private void OnDestroy()
-        {
-            StopTransport();
-        }
-
-        private void Update()
+        public void Tick()
         {
             if (Volatile.Read(ref _pendingCount) == 0 && _activeCoroutines == 0) return;
 
@@ -392,44 +244,8 @@ namespace TickRpc
                 return;
             }
 
-            if (req.Method == "rpc.call")
-            {
-                string opName = GetStringParam(req.Params, "operation");
-                if (string.IsNullOrEmpty(opName))
-                {
-                    SendError(req, ErrInvalidParams, "Missing required parameter 'operation'", null);
-                    return;
-                }
-                RpcContext ctx = BuildContext(opName, req.Params);
-                if (_coroutineHandlers.TryGetValue(opName, out Func<RpcContext, IEnumerator> coHandler))
-                {
-                    StartCoroutine(ExecuteCoroutineStep(req, ctx, coHandler));
-                    return;
-                }
-                if (_syncHandlers.TryGetValue(opName, out Action<RpcContext> syncHandler))
-                {
-                    double startedMs = GetMonotonicMs();
-                    try
-                    {
-                        syncHandler(ctx);
-                        double completedMs = GetMonotonicMs();
-                        SendResult(req, BuildCallResultPayload(ctx, startedMs, completedMs));
-                    }
-                    catch (Exception ex)
-                    {
-                        SendError(req, ErrOperationFailed, ex.Message, new Dictionary<string, object>
-                        {
-                            { "operation", opName },
-                            { "error_type", ex.GetType().Name }
-                        });
-                    }
-                    return;
-                }
-                SendError(req, ErrMethodNotFound, "Unknown operation: " + opName, null);
-                return;
-            }
-
-            if (req.Method == "rpc.schedule_terminal")
+            bool terminal = req.Method == "rpc.schedule_terminal";
+            if (req.Method == "rpc.call" || terminal)
             {
                 string opName = GetStringParam(req.Params, "operation");
                 if (string.IsNullOrEmpty(opName))
@@ -445,20 +261,45 @@ namespace TickRpc
                     return;
                 }
 
-                int delayMs = Math.Max(0, GetIntParam(req.Params, "delay_ms", 20));
                 RpcContext ctx = BuildContext(opName, req.Params);
-                var ack = new Dictionary<string, object>
+                if (terminal)
                 {
-                    { "status", "TRIGGER_SCHEDULED" },
-                    { "operation", opName },
-                    { "pid", GetCurrentPid() },
-                    { "delay_ms", delayMs },
-                    { "metadata", new Dictionary<string, object> { { "session_id", _sessionId } } }
-                };
+                    int delayMs = Math.Max(0, GetIntParam(req.Params, "delay_ms", 20));
+                    var ack = new Dictionary<string, object>
+                    {
+                        { "status", "TRIGGER_SCHEDULED" },
+                        { "operation", opName },
+                        { "pid", GetCurrentPid() },
+                        { "delay_ms", delayMs },
+                        { "metadata", new Dictionary<string, object> { { "session_id", _sessionId } } }
+                    };
 
-                // Flush phase-1 acknowledgement synchronously before executing the terminal action.
-                SendResult(req, ack);
-                StartCoroutine(ExecuteTerminalAfterDelay(delayMs, ctx, syncHandler, coHandler));
+                    // Flush phase-1 acknowledgement synchronously before executing the terminal action.
+                    SendResult(req, ack);
+                    StartRoutine(ExecuteTerminalAfterDelay(delayMs, ctx, syncHandler, coHandler));
+                    return;
+                }
+                if (hasCo)
+                {
+                    StartRoutine(ExecuteCoroutineStep(req, ctx, coHandler));
+                    return;
+                }
+
+                double startedMs = GetMonotonicMs();
+                try
+                {
+                    syncHandler(ctx);
+                    double completedMs = GetMonotonicMs();
+                    SendResult(req, BuildCallResultPayload(ctx, startedMs, completedMs));
+                }
+                catch (Exception ex)
+                {
+                    SendError(req, ErrOperationFailed, ex.Message, new Dictionary<string, object>
+                    {
+                        { "operation", opName },
+                        { "error_type", ex.GetType().Name }
+                    });
+                }
                 return;
             }
 
@@ -539,7 +380,7 @@ namespace TickRpc
             {
                 if (delayMs > 0)
                 {
-                    yield return new WaitForSecondsRealtime(delayMs / 1000f);
+                    yield return WaitForDelay(delayMs);
                 }
                 else
                 {
@@ -628,9 +469,9 @@ namespace TickRpc
             return new Dictionary<string, object>
             {
                 { "protocol", ProtocolVersion },
-                { "engine", "unity" },
-                { "engine_version", Application.unityVersion },
-                { "platform", Application.platform.ToString() },
+                { "engine", EngineName },
+                { "engine_version", EngineVersion },
+                { "platform", PlatformName },
                 { "session_id", _sessionId },
                 { "pid", GetCurrentPid() },
                 { "ready", _ready },
@@ -678,7 +519,7 @@ namespace TickRpc
             return false;
         }
 
-        private void EnqueueJsonMessage(string json, Action<string> reply)
+        public void EnqueueJsonMessage(string json, Action<string> reply)
         {
             object rawParsed;
             try
@@ -794,16 +635,13 @@ namespace TickRpc
             };
         }
 
-        private double GetMonotonicMs()
+        protected virtual double GetMonotonicMs()
         {
-            return _monoClock != null ? _monoClock.Elapsed.TotalMilliseconds : (Time.realtimeSinceStartup * 1000.0);
+            return _monoClock.Elapsed.TotalMilliseconds;
         }
 
-        private static int GetCurrentPid()
+        protected virtual int GetCurrentPid()
         {
-#if UNITY_WEBGL && !UNITY_EDITOR
-            return 0;
-#else
             try
             {
                 return Process.GetCurrentProcess().Id;
@@ -812,7 +650,6 @@ namespace TickRpc
             {
                 return 0;
             }
-#endif
         }
 
         private static string GetStringParam(Dictionary<string, object> dict, string key)
@@ -849,262 +686,21 @@ namespace TickRpc
             return new Dictionary<string, object>();
         }
 
-        private void EmitDiagnostic(string message)
+        protected void EmitDiagnostic(string message)
         {
             _diagnosticSink?.Invoke(message);
         }
 
-#if UNITY_WEBGL && !UNITY_EDITOR
-        // Called from TickRpcWebSocket.jslib via SendMessage.
-        public void OnWsOpen(string _)
+        public string BuildHelloNotification()
         {
-            _wsConnected = true;
             var helloNotif = new Dictionary<string, object>
             {
                 { "jsonrpc", "2.0" },
                 { "method", "rpc.hello" },
                 { "params", BuildHelloPayload() }
             };
-            TickRpcWsSend(MiniJson.Serialize(helloNotif));
+            return MiniJson.Serialize(helloNotif);
         }
-
-        public void OnWsMessage(string json)
-        {
-            EnqueueJsonMessage(json, payload =>
-            {
-                if (_wsConnected)
-                {
-                    TickRpcWsSend(payload);
-                }
-            });
-        }
-
-        public void OnWsClose(string _)
-        {
-            _wsConnected = false;
-        }
-#else
-        private void AcceptLoop()
-        {
-            while (_running)
-            {
-                TcpClient client;
-                try
-                {
-                    TcpListener listener = _listener;
-                    if (listener == null)
-                    {
-                        break;
-                    }
-                    client = listener.AcceptTcpClient();
-                }
-                catch
-                {
-                    if (!_running)
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                if (client == null)
-                {
-                    break;
-                }
-
-                ClientSession session;
-                try
-                {
-                    client.NoDelay = true;
-                    NetworkStream stream = client.GetStream();
-                    session = new ClientSession
-                    {
-                        Client = client,
-                        Stream = stream
-                    };
-                }
-                catch
-                {
-                    SafeCloseTcpClient(client, null);
-                    continue;
-                }
-
-                lock (_sendLock)
-                {
-                    if (!_running)
-                    {
-                        SafeCloseTcpClient(session.Client, session.Stream);
-                        break;
-                    }
-                    if (_activeSession != null)
-                    {
-                        SafeCloseTcpClient(_activeSession.Client, _activeSession.Stream);
-                        _activeSession = null;
-                    }
-                    for (int i = _sessions.Count - 1; i >= 0; i--)
-                    {
-                        Thread rt = _sessions[i].ReaderThread;
-                        if (rt != null && !rt.IsAlive)
-                        {
-                            _sessions.RemoveAt(i);
-                        }
-                    }
-                    session.ConnectionId = ++_nextConnectionId;
-                    _activeSession = session;
-                    Thread readerThread = new Thread(() => ReceiveLoop(session))
-                    {
-                        IsBackground = true,
-                        Name = "TickRpc-Recv-" + session.ConnectionId
-                    };
-                    session.ReaderThread = readerThread;
-                    _sessions.Add(session);
-                    readerThread.Start();
-                }
-            }
-        }
-
-        private void ReceiveLoop(ClientSession session)
-        {
-            TcpClient client = session.Client;
-            NetworkStream stream = session.Stream;
-            byte[] buffer = new byte[InitialReceiveBufferBytes];
-            int buffered = 0;
-
-            try
-            {
-                while (_running && client != null && client.Connected)
-                {
-                    if (buffered < 4)
-                    {
-                        int n = stream.Read(buffer, buffered, buffer.Length - buffered);
-                        if (n <= 0)
-                        {
-                            break;
-                        }
-                        buffered += n;
-                        continue;
-                    }
-
-                    int frameLength = (buffer[0] << 24)
-                        | (buffer[1] << 16)
-                        | (buffer[2] << 8)
-                        | buffer[3];
-                    if (frameLength <= 0 || frameLength > MaxFrameBytes)
-                    {
-                        EmitDiagnostic("Invalid incoming frame length: " + frameLength);
-                        break;
-                    }
-
-                    int totalNeeded = 4 + frameLength;
-                    if (totalNeeded > buffer.Length)
-                    {
-                        byte[] grown = new byte[Math.Max(totalNeeded, buffer.Length * 2)];
-                        Buffer.BlockCopy(buffer, 0, grown, 0, buffered);
-                        buffer = grown;
-                    }
-
-                    while (buffered < totalNeeded)
-                    {
-                        int n = stream.Read(buffer, buffered, buffer.Length - buffered);
-                        if (n <= 0)
-                        {
-                            return;
-                        }
-                        buffered += n;
-                    }
-
-                    string json = Encoding.UTF8.GetString(buffer, 4, frameLength);
-                    int remaining = buffered - totalNeeded;
-                    if (remaining > 0)
-                    {
-                        Buffer.BlockCopy(buffer, totalNeeded, buffer, 0, remaining);
-                    }
-                    buffered = remaining;
-
-                    ClientSession replySession = session;
-                    EnqueueJsonMessage(json, payload => SendTcpFrame(replySession, payload));
-                }
-            }
-            catch
-            {
-                // Peer disconnect terminates this receive loop silently.
-            }
-            finally
-            {
-                lock (_sendLock)
-                {
-                    if (ReferenceEquals(_activeSession, session))
-                    {
-                        _activeSession = null;
-                    }
-                    _sessions.Remove(session);
-                }
-                SafeCloseTcpClient(client, stream);
-            }
-        }
-
-        private void SendTcpFrame(ClientSession session, string json)
-        {
-            if (session == null || !_running)
-            {
-                return;
-            }
-            byte[] body = Encoding.UTF8.GetBytes(json);
-            if (body.Length <= 0 || body.Length > MaxFrameBytes)
-            {
-                return;
-            }
-            lock (_sendLock)
-            {
-                if (!_running || !ReferenceEquals(_activeSession, session) || session.Stream == null)
-                {
-                    return;
-                }
-                try
-                {
-                    int len = body.Length;
-                    _lengthPrefixScratch[0] = (byte)((len >> 24) & 0xFF);
-                    _lengthPrefixScratch[1] = (byte)((len >> 16) & 0xFF);
-                    _lengthPrefixScratch[2] = (byte)((len >> 8) & 0xFF);
-                    _lengthPrefixScratch[3] = (byte)(len & 0xFF);
-                    session.Stream.Write(_lengthPrefixScratch, 0, 4);
-                    session.Stream.Write(body, 0, body.Length);
-                    session.Stream.Flush();
-                }
-                catch
-                {
-                    // Ignore write errors after disconnect.
-                }
-            }
-        }
-
-        private static void SafeCloseTcpClient(TcpClient client, NetworkStream stream)
-        {
-            try
-            {
-                client?.Client?.Shutdown(SocketShutdown.Both);
-            }
-            catch
-            {
-                // Ignore socket shutdown error.
-            }
-            try
-            {
-                stream?.Close();
-            }
-            catch
-            {
-                // Ignore close error.
-            }
-            try
-            {
-                client?.Close();
-            }
-            catch
-            {
-                // Ignore close error.
-            }
-        }
-#endif
 
         /// <summary>
         /// Minimal zero-dependency JSON codec supporting objects, arrays, strings, numbers, bools, and null.
@@ -1366,4 +962,445 @@ namespace TickRpc
             }
         }
     }
+
+#if !UNITY_WEBGL || UNITY_EDITOR || TICKRPC_CORE_ONLY
+    /// <summary>Reusable native TCP transport. Subclasses only supply engine hooks.</summary>
+    public abstract class TickRpcTcpSession : TickRpcSession
+    {
+        private const int InitialReceiveBufferBytes = 16 * 1024;
+        private readonly object _sendLock = new object();
+        private sealed class ClientSession
+        {
+            public long ConnectionId;
+            public TcpClient Client;
+            public NetworkStream Stream;
+            public Thread ReaderThread;
+        }
+
+        private TcpListener _listener;
+        private Thread _acceptThread;
+        private ClientSession _activeSession;
+        private readonly List<ClientSession> _sessions = new List<ClientSession>();
+        private long _nextConnectionId;
+        private volatile bool _running;
+        private readonly byte[] _lengthPrefixScratch = new byte[4];
+
+        public int ListeningPort { get; private set; }
+
+        public void StartTcp(string host = "127.0.0.1", int port = DefaultTcpPort)
+        {
+            StopTransport();
+            IPAddress bindAddr = string.IsNullOrEmpty(host) ? IPAddress.Loopback : IPAddress.Parse(host);
+            _listener = new TcpListener(bindAddr, port);
+            _listener.Start(4);
+            ListeningPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _running = true;
+            _acceptThread = new Thread(AcceptLoop)
+            {
+                IsBackground = true,
+                Name = "TickRpc-Accept"
+            };
+            _acceptThread.Start();
+            EmitDiagnostic("LISTENING tcp://" + bindAddr + ":" + ListeningPort);
+        }
+
+        public override void StopTransport()
+        {
+            _running = false;
+            TcpListener listener = _listener;
+            _listener = null;
+            try
+            {
+                listener?.Stop();
+            }
+            catch
+            {
+                // Ignore shutdown race.
+            }
+
+            Thread acceptToJoin = _acceptThread;
+            _acceptThread = null;
+
+            List<ClientSession> sessionsToJoin;
+            lock (_sendLock)
+            {
+                _activeSession = null;
+                sessionsToJoin = new List<ClientSession>(_sessions);
+                _sessions.Clear();
+            }
+
+            for (int i = 0; i < sessionsToJoin.Count; i++)
+            {
+                SafeCloseTcpClient(sessionsToJoin[i].Client, sessionsToJoin[i].Stream);
+            }
+
+            Thread current = Thread.CurrentThread;
+            if (acceptToJoin != null && !ReferenceEquals(acceptToJoin, current))
+            {
+                try
+                {
+                    acceptToJoin.Join(2000);
+                }
+                catch
+                {
+                    // Ignore join interruption.
+                }
+            }
+
+            for (int i = 0; i < sessionsToJoin.Count; i++)
+            {
+                Thread rt = sessionsToJoin[i].ReaderThread;
+                if (rt != null && !ReferenceEquals(rt, current))
+                {
+                    try
+                    {
+                        rt.Join(2000);
+                    }
+                    catch
+                    {
+                        // Ignore join interruption.
+                    }
+                }
+            }
+        }
+
+        private void AcceptLoop()
+        {
+            while (_running)
+            {
+                TcpClient client;
+                try
+                {
+                    TcpListener listener = _listener;
+                    if (listener == null)
+                    {
+                        break;
+                    }
+                    client = listener.AcceptTcpClient();
+                }
+                catch
+                {
+                    if (!_running)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if (client == null)
+                {
+                    break;
+                }
+
+                ClientSession session;
+                try
+                {
+                    client.NoDelay = true;
+                    NetworkStream stream = client.GetStream();
+                    session = new ClientSession
+                    {
+                        Client = client,
+                        Stream = stream
+                    };
+                }
+                catch
+                {
+                    SafeCloseTcpClient(client, null);
+                    continue;
+                }
+
+                lock (_sendLock)
+                {
+                    if (!_running)
+                    {
+                        SafeCloseTcpClient(session.Client, session.Stream);
+                        break;
+                    }
+                    if (_activeSession != null)
+                    {
+                        SafeCloseTcpClient(_activeSession.Client, _activeSession.Stream);
+                        _activeSession = null;
+                    }
+                    for (int i = _sessions.Count - 1; i >= 0; i--)
+                    {
+                        Thread rt = _sessions[i].ReaderThread;
+                        if (rt != null && !rt.IsAlive)
+                        {
+                            _sessions.RemoveAt(i);
+                        }
+                    }
+                    session.ConnectionId = ++_nextConnectionId;
+                    _activeSession = session;
+                    Thread readerThread = new Thread(() => ReceiveLoop(session))
+                    {
+                        IsBackground = true,
+                        Name = "TickRpc-Recv-" + session.ConnectionId
+                    };
+                    session.ReaderThread = readerThread;
+                    _sessions.Add(session);
+                    readerThread.Start();
+                }
+            }
+        }
+
+        private void ReceiveLoop(ClientSession session)
+        {
+            TcpClient client = session.Client;
+            NetworkStream stream = session.Stream;
+            byte[] buffer = new byte[InitialReceiveBufferBytes];
+            int buffered = 0;
+
+            try
+            {
+                while (_running && client != null && client.Connected)
+                {
+                    if (buffered < 4)
+                    {
+                        int n = stream.Read(buffer, buffered, buffer.Length - buffered);
+                        if (n <= 0)
+                        {
+                            break;
+                        }
+                        buffered += n;
+                        continue;
+                    }
+
+                    int frameLength = (buffer[0] << 24)
+                        | (buffer[1] << 16)
+                        | (buffer[2] << 8)
+                        | buffer[3];
+                    if (frameLength <= 0 || frameLength > MaxFrameBytes)
+                    {
+                        EmitDiagnostic("Invalid incoming frame length: " + frameLength);
+                        break;
+                    }
+
+                    int totalNeeded = 4 + frameLength;
+                    if (totalNeeded > buffer.Length)
+                    {
+                        byte[] grown = new byte[Math.Max(totalNeeded, buffer.Length * 2)];
+                        Buffer.BlockCopy(buffer, 0, grown, 0, buffered);
+                        buffer = grown;
+                    }
+
+                    while (buffered < totalNeeded)
+                    {
+                        int n = stream.Read(buffer, buffered, buffer.Length - buffered);
+                        if (n <= 0)
+                        {
+                            return;
+                        }
+                        buffered += n;
+                    }
+
+                    string json = Encoding.UTF8.GetString(buffer, 4, frameLength);
+                    int remaining = buffered - totalNeeded;
+                    if (remaining > 0)
+                    {
+                        Buffer.BlockCopy(buffer, totalNeeded, buffer, 0, remaining);
+                    }
+                    buffered = remaining;
+
+                    ClientSession replySession = session;
+                    EnqueueJsonMessage(json, payload => SendTcpFrame(replySession, payload));
+                }
+            }
+            catch
+            {
+                // Peer disconnect terminates this receive loop silently.
+            }
+            finally
+            {
+                lock (_sendLock)
+                {
+                    if (ReferenceEquals(_activeSession, session))
+                    {
+                        _activeSession = null;
+                    }
+                    _sessions.Remove(session);
+                }
+                SafeCloseTcpClient(client, stream);
+            }
+        }
+
+        private void SendTcpFrame(ClientSession session, string json)
+        {
+            if (session == null || !_running)
+            {
+                return;
+            }
+            byte[] body = Encoding.UTF8.GetBytes(json);
+            if (body.Length <= 0 || body.Length > MaxFrameBytes)
+            {
+                return;
+            }
+            lock (_sendLock)
+            {
+                if (!_running || !ReferenceEquals(_activeSession, session) || session.Stream == null)
+                {
+                    return;
+                }
+                try
+                {
+                    int len = body.Length;
+                    _lengthPrefixScratch[0] = (byte)((len >> 24) & 0xFF);
+                    _lengthPrefixScratch[1] = (byte)((len >> 16) & 0xFF);
+                    _lengthPrefixScratch[2] = (byte)((len >> 8) & 0xFF);
+                    _lengthPrefixScratch[3] = (byte)(len & 0xFF);
+                    session.Stream.Write(_lengthPrefixScratch, 0, 4);
+                    session.Stream.Write(body, 0, body.Length);
+                    session.Stream.Flush();
+                }
+                catch
+                {
+                    // Ignore write errors after disconnect.
+                }
+            }
+        }
+
+        private static void SafeCloseTcpClient(TcpClient client, NetworkStream stream)
+        {
+            try
+            {
+                client?.Client?.Shutdown(SocketShutdown.Both);
+            }
+            catch
+            {
+                // Ignore socket shutdown error.
+            }
+            try
+            {
+                stream?.Close();
+            }
+            catch
+            {
+                // Ignore close error.
+            }
+            try
+            {
+                client?.Close();
+            }
+            catch
+            {
+                // Ignore close error.
+            }
+        }
+    }
+#endif
+
+#if !TICKRPC_CORE_ONLY
+    /// <summary>
+    /// Zero-dependency TickRPC host for Unity (Native TCP listener + WebGL/MiniGame Reverse WS).
+    /// Idle frames perform only a single atomic read with zero locks and zero managed allocations.
+    /// Diagnostic messages are delivered exclusively via optional callback or JSON-RPC responses.
+    /// </summary>
+    public sealed class TickRpcHost : MonoBehaviour
+    {
+        public const string ProtocolVersion = TickRpcSession.ProtocolVersion;
+        public const int DefaultTcpPort = TickRpcSession.DefaultTcpPort;
+        public const int MaxFrameBytes = TickRpcSession.MaxFrameBytes;
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+        [DllImport("__Internal")]
+        private static extern void TickRpcWsConnect(
+            string url,
+            string gameObjectName,
+            string onOpenMethod,
+            string onMessageMethod,
+            string onCloseMethod);
+
+        [DllImport("__Internal")]
+        private static extern void TickRpcWsSend(string text);
+
+        [DllImport("__Internal")]
+        private static extern void TickRpcWsClose();
+
+        private sealed class UnitySession : TickRpcSession
+#else
+        private sealed class UnitySession : TickRpcTcpSession
+#endif
+        {
+            private readonly TickRpcHost _host;
+            public UnitySession(TickRpcHost host) { _host = host; }
+
+            protected override string EngineName => "unity";
+            protected override string EngineVersion => Application.unityVersion;
+            protected override string PlatformName => Application.platform.ToString();
+            protected override void StartRoutine(IEnumerator routine) => _host.StartCoroutine(routine);
+            protected override object WaitForDelay(int milliseconds) => new WaitForSecondsRealtime(milliseconds / 1000f);
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+            private bool _wsConnected;
+            protected override int GetCurrentPid() => 0;
+            public int ListeningPort => 0;
+            public void StartTcp(string host, int port)
+            {
+                EmitDiagnostic("TCP listen mode is unavailable in WebGL builds; call StartReverseWs instead.");
+            }
+
+            public void StartReverseWs(string url)
+            {
+                TickRpcWsConnect(url, _host.gameObject.name, "OnWsOpen", "OnWsMessage", "OnWsClose");
+            }
+
+            public override void StopTransport()
+            {
+                if (!_wsConnected) return;
+                _wsConnected = false;
+                TickRpcWsClose();
+            }
+
+            public void OnOpen()
+            {
+                _wsConnected = true;
+                TickRpcWsSend(BuildHelloNotification());
+            }
+
+            public void OnMessage(string json)
+            {
+                EnqueueJsonMessage(json, payload => { if (_wsConnected) TickRpcWsSend(payload); });
+            }
+
+            public void OnClose() { _wsConnected = false; }
+#else
+            public void StartReverseWs(string url)
+            {
+                EmitDiagnostic("Reverse WebSocket native stub: use WebGL jslib build target or StartTcp.");
+            }
+#endif
+        }
+
+        private UnitySession _session;
+        private UnitySession Session => _session ?? (_session = new UnitySession(this));
+        private void Awake() { if (_session == null) _session = new UnitySession(this); }
+        private void Update() { _session.Tick(); }
+        private void OnDestroy() { _session?.StopTransport(); }
+
+        public int ListeningPort => Session.ListeningPort;
+        public bool IsReady => Session.IsReady;
+        public string SessionId => Session.SessionId;
+        public bool IsQuiescing => Session.IsQuiescing;
+
+        public void Configure(
+            string sessionId = "",
+            bool ready = true,
+            Dictionary<string, object> metadata = null,
+            Action<string> diagnosticSink = null)
+            => Session.Configure(sessionId, ready, metadata, diagnosticSink);
+
+        public void SetReady(bool ready) => Session.SetReady(ready);
+        public void SetEnsureReadyHandler(Func<Dictionary<string, object>, Dictionary<string, object>> handler)
+            => Session.SetEnsureReadyHandler(handler);
+        public void RegisterOperation(string name, Action<RpcContext> handler) => Session.RegisterOperation(name, handler);
+        public void RegisterCoroutine(string name, Func<RpcContext, IEnumerator> handler) => Session.RegisterCoroutine(name, handler);
+        public void StartTcp(string host = "127.0.0.1", int port = DefaultTcpPort) => Session.StartTcp(host, port);
+        public void StartReverseWs(string wsUrl) => Session.StartReverseWs(wsUrl);
+        public void StopTransport() => Session.StopTransport();
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+        public void OnWsOpen(string _) => Session.OnOpen();
+        public void OnWsMessage(string json) => Session.OnMessage(json);
+        public void OnWsClose(string _) => Session.OnClose();
+#endif
+    }
+#endif
 }

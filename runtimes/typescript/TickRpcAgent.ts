@@ -268,7 +268,16 @@ function isValidJsonRpcId(value: unknown): value is string | number | null {
   );
 }
 
-export class TickRpcAgent {
+/** Transport-independent session. Hosts supply delivery, clock and scheduling. */
+export abstract class TickRpcAgentBase {
+  protected abstract sendText(text: string): void;
+  public abstract close(): void;
+
+  protected nowMs(): number { return monotonicNowMs(); }
+  protected schedule(callback: () => void, delayMs: number): void {
+    scheduleDelay(callback, delayMs);
+  }
+
   private readonly handlers = new Map<string, OperationHandler>();
   private readonly engine: string;
   private readonly engineVersion: string;
@@ -280,8 +289,6 @@ export class TickRpcAgent {
   private readonly onDiagnostic?: (message: string) => void;
 
   private ready: boolean;
-  private socket: SocketAdapter | null = null;
-  private connected = false;
   private quiesceUntilMonoMs = 0;
 
   constructor(options: TickRpcAgentOptions = {}) {
@@ -296,12 +303,8 @@ export class TickRpcAgent {
     this.onDiagnostic = options.onDiagnostic;
   }
 
-  public get isConnected(): boolean {
-    return this.connected;
-  }
-
   public get isQuiescing(): boolean {
-    return monotonicNowMs() < this.quiesceUntilMonoMs;
+    return this.nowMs() < this.quiesceUntilMonoMs;
   }
 
   public setReady(ready: boolean): void {
@@ -314,127 +317,6 @@ export class TickRpcAgent {
 
   public registerOperation(name: string, handler: OperationHandler): void {
     this.handlers.set(name, handler);
-  }
-
-  public connect(wsUrl: string): void {
-    this.close();
-    const g = getGlobalObject();
-
-    const bindHandlers = (
-      currentSocket: SocketAdapter,
-      attach: (
-        onOpen: () => void,
-        onMessage: (rawData: unknown) => void,
-        onClose: () => void
-      ) => void
-    ): void => {
-      this.socket = currentSocket;
-      const handleOpen = (): void => {
-        if (this.socket !== currentSocket) {
-          return;
-        }
-        this.connected = true;
-        this.sendJson({
-          jsonrpc: "2.0",
-          method: "rpc.hello",
-          params: this.buildHello(),
-        });
-      };
-
-      const handleMessage = (rawData: unknown): void => {
-        if (this.socket !== currentSocket) {
-          return;
-        }
-        const text = decodeIncomingData(rawData);
-        if (text !== null) {
-          void this.handleRawMessage(text);
-        }
-      };
-
-      const handleClose = (): void => {
-        if (this.socket !== currentSocket) {
-          return;
-        }
-        this.connected = false;
-        this.socket = null;
-      };
-
-      attach(handleOpen, handleMessage, handleClose);
-    };
-
-    const wxApi = g.wx as MiniGameGlobal | undefined;
-    if (wxApi && typeof wxApi.connectSocket === "function") {
-      const task = wxApi.connectSocket({ url: wsUrl });
-      bindHandlers(
-        {
-          send: (text: string) => task.send({ data: text }),
-          close: () => task.close(),
-        },
-        (handleOpen, handleMessage, handleClose) => {
-          task.onOpen(handleOpen);
-          task.onMessage((res) => handleMessage(res.data));
-          task.onClose(handleClose);
-          task.onError(() => handleClose());
-        }
-      );
-      return;
-    }
-
-    const ttApi = g.tt as MiniGameGlobal | undefined;
-    if (ttApi && typeof ttApi.connectSocket === "function") {
-      const task = ttApi.connectSocket({ url: wsUrl });
-      bindHandlers(
-        {
-          send: (text: string) => task.send({ data: text }),
-          close: () => task.close(),
-        },
-        (handleOpen, handleMessage, handleClose) => {
-          task.onOpen(handleOpen);
-          task.onMessage((res) => handleMessage(res.data));
-          task.onClose(handleClose);
-          task.onError(() => handleClose());
-        }
-      );
-      return;
-    }
-
-    const WsCtor = g.WebSocket as WebSocketConstructorLike | undefined;
-    if (typeof WsCtor === "function") {
-      const ws = new WsCtor(wsUrl);
-      try {
-        ws.binaryType = "arraybuffer";
-      } catch {
-        // Ignore read-only binaryType on custom WebSocket shims.
-      }
-      bindHandlers(
-        {
-          send: (text: string) => ws.send(text),
-          close: () => ws.close(),
-        },
-        (handleOpen, handleMessage, handleClose) => {
-          ws.onopen = handleOpen;
-          ws.onmessage = (evt: WebSocketMessageEventLike) => handleMessage(evt.data);
-          ws.onclose = handleClose;
-          ws.onerror = () => handleClose();
-        }
-      );
-      return;
-    }
-
-    this.emitDiagnostic("No compatible WebSocket client API available in this runtime.");
-  }
-
-  public close(): void {
-    const sock = this.socket;
-    this.socket = null;
-    this.connected = false;
-    if (sock) {
-      try {
-        sock.close();
-      } catch {
-        // Ignore teardown failures.
-      }
-    }
   }
 
   public buildHello(): HelloPayload {
@@ -451,7 +333,7 @@ export class TickRpcAgent {
     };
   }
 
-  private async handleRawMessage(rawText: string): Promise<void> {
+  protected async handleRawMessage(rawText: string): Promise<void> {
     let rawParsed: unknown;
     try {
       rawParsed = JSON.parse(rawText);
@@ -554,7 +436,7 @@ export class TickRpcAgent {
           ? Number(params.duration_ms)
           : 0;
       const durationMs = Number.isFinite(rawDuration) ? Math.max(0, rawDuration) : 0;
-      const untilMonoMs = monotonicNowMs() + durationMs;
+      const untilMonoMs = this.nowMs() + durationMs;
       if (untilMonoMs > this.quiesceUntilMonoMs) {
         this.quiesceUntilMonoMs = untilMonoMs;
       }
@@ -570,7 +452,7 @@ export class TickRpcAgent {
       return;
     }
 
-    if (method === "rpc.call") {
+    if (method === "rpc.call" || method === "rpc.schedule_terminal") {
       const opName = typeof params.operation === "string" ? params.operation : "";
       if (!opName) {
         this.sendError(
@@ -588,13 +470,42 @@ export class TickRpcAgent {
         return;
       }
       const ctx = this.createContext(opName, this.asRecord(params.args), this.asRecord(params.context));
-      const startedMonoMs = monotonicNowMs();
+      if (method === "rpc.schedule_terminal") {
+        const rawDelay =
+          params.delay_ms !== undefined && params.delay_ms !== null
+            ? Number(params.delay_ms)
+            : 20;
+        const delayMs = Number.isFinite(rawDelay) ? Math.max(0, rawDelay) : 20;
+        const ack: TerminalScheduleAck = {
+          status: "TRIGGER_SCHEDULED",
+          operation: opName,
+          pid: this.pid,
+          delay_ms: delayMs,
+          metadata: { session_id: this.sessionId },
+        };
+        // Phase 1: send pre-confirmation before scheduling destructive execution.
+        this.sendResult(reqId, ack, hasId);
+
+        this.schedule(() => {
+          Promise.resolve()
+            .then(() => handler(ctx))
+            .catch((err) => {
+              this.emitDiagnostic(`Terminal operation error: ${this.errorMessage(err)}`);
+            })
+            .finally(() => {
+              this.close();
+            });
+        }, delayMs);
+        return;
+      }
+
+      const startedMonoMs = this.nowMs();
       try {
         const ret = await Promise.resolve(handler(ctx));
         if (ret && typeof ret === "object") {
           Object.assign(ctx.returnData, ret);
         }
-        const completedMonoMs = monotonicNowMs();
+        const completedMonoMs = this.nowMs();
         const payload: CallResultPayload = {
           status: ctx.status,
           operation: opName,
@@ -614,52 +525,6 @@ export class TickRpcAgent {
           hasId
         );
       }
-      return;
-    }
-
-    if (method === "rpc.schedule_terminal") {
-      const opName = typeof params.operation === "string" ? params.operation : "";
-      if (!opName) {
-        this.sendError(
-          reqId,
-          ERR_INVALID_PARAMS,
-          "Missing required parameter 'operation'",
-          undefined,
-          hasId
-        );
-        return;
-      }
-      const handler = this.handlers.get(opName);
-      if (!handler) {
-        this.sendError(reqId, ERR_METHOD_NOT_FOUND, `Unknown operation: ${opName}`, undefined, hasId);
-        return;
-      }
-      const rawDelay =
-        params.delay_ms !== undefined && params.delay_ms !== null
-          ? Number(params.delay_ms)
-          : 20;
-      const delayMs = Number.isFinite(rawDelay) ? Math.max(0, rawDelay) : 20;
-      const ctx = this.createContext(opName, this.asRecord(params.args), this.asRecord(params.context));
-      const ack: TerminalScheduleAck = {
-        status: "TRIGGER_SCHEDULED",
-        operation: opName,
-        pid: this.pid,
-        delay_ms: delayMs,
-        metadata: { session_id: this.sessionId },
-      };
-      // Phase 1: send pre-confirmation before scheduling destructive execution.
-      this.sendResult(reqId, ack, hasId);
-
-      scheduleDelay(() => {
-        Promise.resolve()
-          .then(() => handler(ctx))
-          .catch((err) => {
-            this.emitDiagnostic(`Terminal operation error: ${this.errorMessage(err)}`);
-          })
-          .finally(() => {
-            this.close();
-          });
-      }, delayMs);
       return;
     }
 
@@ -726,12 +591,9 @@ export class TickRpcAgent {
     });
   }
 
-  private sendJson(payload: Record<string, unknown>): void {
-    if (!this.socket || !this.connected) {
-      return;
-    }
+  protected sendJson(payload: Record<string, unknown>): void {
     try {
-      this.socket.send(JSON.stringify(payload));
+      this.sendText(JSON.stringify(payload));
     } catch {
       // Ignore send errors on closed socket.
     }
@@ -751,9 +613,172 @@ export class TickRpcAgent {
     return String(err);
   }
 
-  private emitDiagnostic(message: string): void {
+  protected emitDiagnostic(message: string): void {
     if (this.onDiagnostic) {
       this.onDiagnostic(message);
     }
+  }
+}
+
+/** Standard WebSocket and mini-game transport, with immediate dispatch by default. */
+export class TickRpcAgent extends TickRpcAgentBase {
+  private socket: SocketAdapter | null = null;
+  private connected = false;
+
+  protected sendText(text: string): void {
+    if (this.connected) this.socket?.send(text);
+  }
+
+  protected dispatchMessage(callback: () => void): void { callback(); }
+
+  public get isConnected(): boolean {
+    return this.connected;
+  }
+
+  public connect(wsUrl: string): void {
+    this.close();
+    const g = getGlobalObject();
+
+    const bindHandlers = (
+      currentSocket: SocketAdapter,
+      attach: (
+        onOpen: () => void,
+        onMessage: (rawData: unknown) => void,
+        onClose: () => void
+      ) => void
+    ): void => {
+      this.socket = currentSocket;
+      const handleOpen = (): void => {
+        if (this.socket !== currentSocket) {
+          return;
+        }
+        this.connected = true;
+        this.sendJson({
+          jsonrpc: "2.0",
+          method: "rpc.hello",
+          params: this.buildHello(),
+        });
+      };
+
+      const handleMessage = (rawData: unknown): void => {
+        if (this.socket !== currentSocket) {
+          return;
+        }
+        const text = decodeIncomingData(rawData);
+        if (text !== null) {
+          this.dispatchMessage(() => {
+            if (this.socket === currentSocket) void this.handleRawMessage(text);
+          });
+        }
+      };
+
+      const handleClose = (): void => {
+        if (this.socket !== currentSocket) {
+          return;
+        }
+        this.connected = false;
+        this.socket = null;
+      };
+
+      attach(handleOpen, handleMessage, handleClose);
+    };
+
+    const miniGame = [g.wx, g.tt].find(api =>
+      typeof (api as MiniGameGlobal | undefined)?.connectSocket === "function"
+    ) as MiniGameGlobal | undefined;
+    if (miniGame) {
+      const task = miniGame.connectSocket({ url: wsUrl });
+      bindHandlers(
+        {
+          send: (text: string) => task.send({ data: text }),
+          close: () => task.close(),
+        },
+        (handleOpen, handleMessage, handleClose) => {
+          task.onOpen(handleOpen);
+          task.onMessage((res) => handleMessage(res.data));
+          task.onClose(handleClose);
+          task.onError(() => handleClose());
+        }
+      );
+      return;
+    }
+
+    const WsCtor = g.WebSocket as WebSocketConstructorLike | undefined;
+    if (typeof WsCtor === "function") {
+      const ws = new WsCtor(wsUrl);
+      try {
+        ws.binaryType = "arraybuffer";
+      } catch {
+        // Ignore read-only binaryType on custom WebSocket shims.
+      }
+      bindHandlers(
+        {
+          send: (text: string) => ws.send(text),
+          close: () => ws.close(),
+        },
+        (handleOpen, handleMessage, handleClose) => {
+          ws.onopen = handleOpen;
+          ws.onmessage = (evt: WebSocketMessageEventLike) => handleMessage(evt.data);
+          ws.onclose = handleClose;
+          ws.onerror = () => handleClose();
+        }
+      );
+      return;
+    }
+
+    this.emitDiagnostic("No compatible WebSocket client API available in this runtime.");
+  }
+
+  public close(): void {
+    const sock = this.socket;
+    this.socket = null;
+    this.connected = false;
+    if (sock) {
+      try {
+        sock.close();
+      } catch {
+        // Ignore teardown failures.
+      }
+    }
+  }
+
+}
+
+/** Engine adapters queue inbound work on the next frame. */
+export abstract class FrameTickRpcAgent extends TickRpcAgent {
+  protected override dispatchMessage(callback: () => void): void {
+    this.schedule(callback, 0);
+  }
+
+  protected abstract override schedule(callback: () => void, delayMs: number): void;
+}
+
+export interface CocosScheduler {
+  scheduleOnce(callback: () => void, delaySeconds: number): void;
+}
+
+export class CocosTickRpcAgent extends FrameTickRpcAgent {
+  constructor(private readonly component: CocosScheduler, options: TickRpcAgentOptions = {}) {
+    super({ engine: "cocos", ...options });
+  }
+
+  protected override schedule(callback: () => void, delayMs: number): void {
+    this.component.scheduleOnce(callback, delayMs / 1000);
+  }
+}
+
+export interface LayaScheduler {
+  frameOnce(frames: number, caller: object, callback: () => void): void;
+  once(delayMs: number, caller: object, callback: () => void): void;
+}
+
+export class LayaTickRpcAgent extends FrameTickRpcAgent {
+  constructor(private readonly timer: LayaScheduler, options: TickRpcAgentOptions = {}) {
+    super({ engine: "laya", ...options });
+  }
+
+  protected override schedule(callback: () => void, delayMs: number): void {
+    if (delayMs > 0) this.timer.once(delayMs, this, callback);
+    else this.timer.frameOnce(1, this, callback);
   }
 }

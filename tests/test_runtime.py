@@ -1522,7 +1522,66 @@ def test_typescript_tsc_strict_nodom_dom_and_node_reverse_ws_end_to_end(tmp_path
     runner_mjs.write_text(
         """import assert from "node:assert/strict";
 import process from "node:process";
-import { TickRpcAgent, decodeIncomingData } from "./dist/TickRpcAgent.mjs";
+import { TickRpcAgent, CocosTickRpcAgent, LayaTickRpcAgent, decodeIncomingData } from "./dist/TickRpcAgent.mjs";
+
+// Exercise both adapters without loading either engine. Frame callbacks remain queued
+// until the host advances, and a replaced connection must discard its queued work.
+for (const engine of ["cocos", "laya"]) {
+  const frames = [];
+  const timers = [];
+  const sent = [];
+  let socket;
+  const previous = globalThis.wx;
+  globalThis.wx = {
+    connectSocket() {
+      socket = {
+        onOpen(cb) { this.open = cb; }, onMessage(cb) { this.receive = cb; },
+        onClose(cb) { this.end = cb; }, onError() {}, close() { this.end(); },
+        send({ data }) { sent.push(JSON.parse(data)); }
+      };
+      return socket;
+    }
+  };
+  const host = engine === "cocos" ? new CocosTickRpcAgent({
+    scheduleOnce(fn, seconds) {
+      if (!seconds) frames.push(fn);
+      else timers.push([seconds * 1000, fn]);
+    }
+  }) : new LayaTickRpcAgent({
+    frameOnce(n, caller, fn) { assert.equal(n, 1); frames.push(fn); },
+    once(ms, caller, fn) { timers.push([ms, fn]); }
+  });
+  let calls = 0;
+  host.registerOperation("play", () => ({ calls: ++calls }));
+  const connect = () => { host.connect("ws://local"); socket.open(); };
+  const request = method => socket.receive({ data: JSON.stringify({
+    jsonrpc: "2.0", id: 1, method, params: { operation: "play", delay_ms: 25 }
+  })});
+  connect();
+  assert.equal(sent.at(-1).params.engine, engine);
+  request("rpc.call");
+  connect();
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(calls, 0);
+  request("rpc.call");
+  assert.equal(calls, 0);
+  frames.shift()();
+  await Promise.resolve();
+  assert.equal(sent.at(-1).result.return_data.calls, 1);
+  request("rpc.schedule_terminal");
+  frames.shift()();
+  assert.equal(sent.at(-1).result.status, "TRIGGER_SCHEDULED");
+  assert.equal(calls, 1);
+  const [delay, fire] = timers.shift();
+  assert.equal(delay, 25);
+  fire();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(calls, 2);
+  assert.equal(host.isConnected, false);
+  if (previous === undefined) delete globalThis.wx;
+  else globalThis.wx = previous;
+}
 
 const sample = "小游戏二进制帧UTF8解码验证-🚀🎯🧪";
 const rawBytes = Buffer.from(sample, "utf8");
@@ -1772,9 +1831,156 @@ def test_lua_and_unreal_hardening_contracts() -> None:
     ) < recv_body.index("InboundQueue.Enqueue(MoveTemp(Req));")
 
     unity_cs = (_TICKRPC_ROOT / "runtimes" / "unity" / "TickRpcHost.cs").read_text(encoding="utf-8")
-    cs_enqueue_body = unity_cs.split("private void EnqueueJsonMessage(", 1)[1].split(
+    cs_enqueue_body = unity_cs.split("public void EnqueueJsonMessage(", 1)[1].split(
         "private static void SendResult(", 1
     )[0]
     assert cs_enqueue_body.index("Interlocked.Increment(ref _pendingCount);") < (
         cs_enqueue_body.index("_inboundQueue.Enqueue(")
     )
+
+
+@pytest.mark.parametrize("symbol", ["TICKRPC_CORE_ONLY", "UNITY_WEBGL"])
+def test_csharp_session_build_variants(tmp_path: Path, symbol: str) -> None:
+    """No Unity assembly in a custom host, no TCP transport required for WebGL."""
+    sdk = subprocess.check_output(["dotnet", "--version"], text=True, timeout=15).split(".")[0]
+    shutil.copyfile(_TICKRPC_ROOT / "runtimes/unity/TickRpcHost.cs", tmp_path / "TickRpcHost.cs")
+    (tmp_path / "Adapter.csproj").write_text(
+        f"""<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup>
+        <TargetFramework>net{sdk}.0</TargetFramework>
+        <OutputType>Exe</OutputType>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <DefineConstants>{symbol}</DefineConstants>
+      </PropertyGroup>
+    </Project>""",
+        encoding="utf8",
+    )
+    (tmp_path / "Adapter.cs").write_text(
+        r"""
+using System;
+using System.Collections;
+using System.Text.Json;
+using TickRpc;
+#if UNITY_WEBGL
+namespace UnityEngine {
+    public class MonoBehaviour {
+        public MonoBehaviour gameObject => this;
+        public string name => "host";
+        public void StartCoroutine(IEnumerator routine) {}
+    }
+    public class WaitForSecondsRealtime { public WaitForSecondsRealtime(float s) {} }
+    public static class Application {
+        public static string unityVersion => "test";
+        public static string platform => "webgl";
+    }
+}
+#endif
+
+sealed class TestSession : TickRpcSession {
+    protected override string EngineName => "headless";
+    protected override string EngineVersion => "1";
+    protected override string PlatformName => "local";
+    protected override object WaitForDelay(int ms) => ms;
+    protected override void StartRoutine(IEnumerator task) => throw new Exception();
+    public override void StopTransport() {}
+
+    public static void Main() {
+        var session = new TestSession();
+        session.Configure("isolated");
+        var hello = JsonDocument.Parse(session.BuildHelloNotification()).RootElement;
+        if (hello.GetProperty("params").GetProperty("engine").GetString() != "headless")
+            throw new Exception("hello");
+        int calls = 0;
+        string result = null;
+        session.RegisterOperation("step", ctx => ctx.ReturnData["count"] = ++calls);
+        session.EnqueueJsonMessage(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""rpc.call"",""params"":{""operation"":""step""}}", text => result = text);
+        if (calls != 0 || result != null) throw new Exception("early dispatch");
+        session.Tick();
+        session.Tick();
+        var data = JsonDocument.Parse(result).RootElement.GetProperty("result").GetProperty("return_data");
+        if (calls != 1 || data.GetProperty("count").GetInt32() != 1) throw new Exception("dispatch");
+    }
+}
+""",
+        encoding="utf8",
+    )
+    result = subprocess.run(
+        ["dotnet", "run", "--project", "Adapter.csproj"],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf8",
+        errors="replace",
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_lua_session_adapters(tmp_path: Path) -> None:
+    lua = os.environ.get("TICKRPC_LUA") or shutil.which("luajit") or shutil.which("lua")
+    if not lua:
+        pytest.skip("Set TICKRPC_LUA to run the Lua adapter test")
+    shutil.copyfile(_TICKRPC_ROOT / "runtimes/lua/tickrpc.lua", tmp_path / "tickrpc.lua")
+    (tmp_path / "adapter.lua").write_text(
+        r"""
+local rpc = dofile("tickrpc.lua")
+local Custom = rpc.AgentBase:extend()
+Custom.engine_name = "headless"
+local function new_socket()
+    return {
+        on_open = function(self, cb) self.open = cb end,
+        on_message = function(self, cb) self.message = cb end,
+        on_close = function(self, cb) self.finish = cb end,
+        send = function(self, value) print(value) end,
+        close = function(self) self.finish() end
+    }
+end
+local socket
+function Custom:create_socket(url)
+    socket = new_socket()
+    return socket
+end
+local timer
+local host = Custom:new({schedule_once=function(delay,cb) assert(delay == 0.025); timer = cb end})
+local calls = 0
+host:register_operation("play", function(ctx) calls = calls + 1; return { count=calls } end)
+assert(host:connect("test"))
+local stale = socket
+assert(host:connect("test"))
+stale.open()
+assert(not host:is_connected())
+socket.open()
+local request = [[{"jsonrpc":"2.0","id":1,"method":"rpc.call","params":{"operation":"play"}}]]
+stale.message(request)
+assert(calls == 0)
+socket.message(request)
+assert(calls == 1)
+socket.message([[{"jsonrpc":"2.0","id":2,"method":"rpc.schedule_terminal","params":{"operation":"play","delay_ms":25}}]])
+assert(calls == 1)
+timer()
+assert(calls == 2 and not host:is_connected())
+
+local events = {}
+local cocos = rpc.new_agent({ws_factory=function()
+    return {
+        registerScriptHandler = function(self,cb,event) events[event] = cb end,
+        sendString = function(self,text) print(text) end,
+        close = function(self) events[2]() end
+    }
+end})
+assert(cocos:connect("test"))
+events[0]()
+assert(cocos:is_connected())
+cocos:close()
+""",
+        encoding="utf8",
+    )
+    out = subprocess.check_output(
+        [lua, "adapter.lua"], cwd=tmp_path, text=True, encoding="utf8", timeout=15
+    )
+    hello, reply, ack, cocos = map(json.loads, out.splitlines())
+    assert hello["params"]["engine"] == "headless"
+    assert reply["result"]["return_data"] == {"count": 1}
+    assert ack["result"]["status"] == "TRIGGER_SCHEDULED"
+    assert cocos["params"]["engine"] == "cocos2dx-lua" and cocos["params"]["operations"] == []
