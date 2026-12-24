@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tickrpc"
+version = "0.1.0"
+description = "Frame-aligned JSON-RPC control for game engines"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/PerrinYong/TickRPC"
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[tool.setuptools]
+packages = ["tickrpc"]
+package-dir = {tickrpc = "."}
+include-package-data = false
+
+[tool.setuptools.package-data]
+tickrpc = [
+    "runtimes/unity/*.cs",
+    "runtimes/unity/*.jslib",
+    "runtimes/unreal/*.h",
+    "runtimes/unreal/*.cpp",
+    "runtimes/typescript/*.ts",
+    "runtimes/lua/*.lua",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint.isort]
+known-first-party = ["tickrpc"]
